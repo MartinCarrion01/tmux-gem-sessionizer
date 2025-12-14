@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+
+set -e
+
+read -p "Search for gems: " query
+
+if [[ -z "$query" ]]; then
+    echo "No query provided. Exiting."
+    exit 1
+fi
+
+encoded_query=$(printf '%s' "$query" | jq -sRr @uri)
+
+echo "Searching for gems matching '$query'..."
+response=$(curl -s "https://rubygems.org/api/v1/search.json?query=${encoded_query}")
+
+if [[ -z "$response" ]] || [[ "$response" == "[]" ]]; then
+    echo "No gems found matching '$query'."
+    exit 1
+fi
+
+selected_gem=$(echo "$response" | jq -r '.[].name' | fzf --prompt="Select a gem: ")
+
+if [[ -z "$selected_gem" ]]; then
+    echo "No gem selected. Exiting."
+    exit 0
+fi
+
+source_code_uri=$(echo "$response" | jq -r --arg name "$selected_gem" '.[] | select(.name == $name) | .source_code_uri // .metadata.source_code_uri // empty')
+
+if [[ -z "$source_code_uri" ]] || [[ "$source_code_uri" == "null" ]]; then
+    echo "Error: No source code URI found for gem '$selected_gem'."
+    exit 1
+fi
+
+clone_url=$(echo "$source_code_uri" | sed -E 's|/tree/[^/]+.*||; s|/blob/[^/]+.*||')
+
+if [[ ! "$clone_url" =~ \.git$ ]]; then
+    clone_url="${clone_url}.git"
+fi
+
+echo "Cloning from: $clone_url"
+
+clone_dir="/tmp/${selected_gem}"
+
+if [[ -d "$clone_dir" ]]; then
+    echo "Directory $clone_dir already exists. Using existing clone."
+else
+    if ! git clone "$clone_url" "$clone_dir" 2>&1; then
+        echo "Error: Failed to clone repository from '$clone_url'."
+        echo "The gem may not have a valid git repository URL."
+        exit 1
+    fi
+fi
+
+echo "Repository cloned to: $clone_dir"
+
+selected_name=$(echo "$selected_gem" | tr . _)
+tmux_running=$(pgrep tmux || true)
+
+if [[ -z $TMUX ]] && [[ -z $tmux_running ]]; then
+    tmux new-session -s "$selected_name" -c "$clone_dir"
+    exit 0
+fi
+
+if ! tmux has-session -t="$selected_name" 2> /dev/null; then
+    tmux new-session -ds "$selected_name" -c "$clone_dir"
+fi
+
+tmux switch-client -t "$selected_name"
